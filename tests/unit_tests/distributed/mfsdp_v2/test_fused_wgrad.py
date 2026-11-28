@@ -21,11 +21,11 @@ from torch.utils.checkpoint import checkpoint
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
+    GradientFinalizationMode,
     Placements,
     PrefetchOrder,
     RuntimePolicy,
     SchedulePolicy,
-    finalize_gradients,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
@@ -136,7 +136,13 @@ def _train_fused_wgrad_model(model, context, optimizer, microbatches, set_to_non
     for _ in range(5):
         optimizer.zero_grad(set_to_none=set_to_none)
         for index, (x, target) in enumerate(microbatches):
-            with finalize_gradients(context, enabled=index == len(microbatches) - 1):
+            with context.finalize_gradients(
+                mode=(
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if index == len(microbatches) - 1
+                    else GradientFinalizationMode.SKIP_OUTER
+                )
+            ):
                 loss = torch.nn.functional.mse_loss(model(x).float(), target)
                 losses.append(loss.detach())
                 (loss / len(microbatches)).backward()
