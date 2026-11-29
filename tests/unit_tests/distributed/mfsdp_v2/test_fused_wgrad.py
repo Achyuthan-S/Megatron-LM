@@ -319,15 +319,14 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup):
     # current stream after the reductions with finish_grad_sync(). With grad_scale, a reduction
     # that ran before backward_dw() would change the gradient.
     for layer in (fused, copied):
-        with fully_shard_context(
-            FsdpContext(device=device, runtime_policy=RuntimePolicy(caller_managed_grad_sync=True))
-        ):
+        with fully_shard_context(FsdpContext(device=device)):
             fully_shard(layer, mesh=mesh, placements=_default_placements(), grad_scale=0.5)
 
     x = torch.randn(4, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
     for layer in (fused, copied):
-        layer(x).float().square().mean().backward()
-        layer.backward_dw()
+        with layer.context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
+            layer(x).float().square().mean().backward()
+            layer.backward_dw()
         layer.context.finish_grad_sync()
     torch.testing.assert_close(fused.weight.grad.full_tensor(), copied.weight.grad.full_tensor())
 
@@ -380,7 +379,11 @@ def test_fused_wgrad_accumulates_across_uses_and_backward_calls(distributed_setu
         with torch.no_grad():
             nn.init.normal_(layer.weight, std=16**-0.5)
         # Registration order has the layer once; execution calls it twice.
-        with fully_shard_context(FsdpContext(device=device, prefetch_order=PrefetchOrder.RECORDED)):
+        with fully_shard_context(
+            FsdpContext(
+                device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+            )
+        ):
             fully_shard(layer, mesh=mesh, placements=_default_placements(), grad_scale=0.5)
         for _ in range(2):
             layer(layer(x)).square().sum().backward()
@@ -412,12 +415,15 @@ def _stalled_backward_grads(distributed_setup, model, context, *, delay_wgrad_co
     x = torch.randn(4, 16, device=distributed_setup.device, requires_grad=True)
 
     def backward():
-        model(x).square().mean().backward()
-        if delay_wgrad_compute:
+        if not delay_wgrad_compute:
+            model(x).square().mean().backward()
+            return
+        with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
+            model(x).square().mean().backward()
             # Forward order, the reverse of backward order.
             for layer in model:
                 layer.backward_dw()
-            context.finish_grad_sync()
+        context.finish_grad_sync()
 
     backward()
     model.zero_grad()
@@ -448,7 +454,6 @@ def _fused_linear_stack(
     delay_wgrad_compute=False,
     schedule_policy=SchedulePolicy(),
     overlap_allgather_reduction=True,
-    caller_managed_grad_sync=False,
 ):
     """Shard three TE Linears, then their parameterless nn.Sequential root, in one context.
 
@@ -478,10 +483,7 @@ def _fused_linear_stack(
     with torch.no_grad():
         for layer in model:
             nn.init.normal_(layer.weight, std=16**-0.5)
-    runtime_policy = RuntimePolicy(
-        overlap_allgather_reduction=overlap_allgather_reduction,
-        caller_managed_grad_sync=caller_managed_grad_sync,
-    )
+    runtime_policy = RuntimePolicy(overlap_allgather_reduction=overlap_allgather_reduction)
     with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)) as context:
         for layer in model:
             fully_shard(
@@ -510,7 +512,11 @@ def test_fused_wgrad_buffer_is_allocated_by_the_previous_module(
     )
 
     def allocated() -> list[int]:
-        return [index for index, layer in enumerate(model) if layer._partial_grads]
+        return [
+            index
+            for index, layer in enumerate(model)
+            if any(group.partial_grad is not None for group in layer.parameter_groups)
+        ]
 
     # Registered after fully_shard(), so these run after MFSDP's own backward pre-hooks.
     seen = {}
@@ -577,9 +583,7 @@ def test_fused_wgrad_delayed_weight_gradients_in_any_order(distributed_setup):
     """Delayed fused wgrads computed in the caller's order still wait for their zeroed buffer."""
     grads = {}
     for fuse in (False, True):
-        model, context = _fused_linear_stack(
-            distributed_setup, fuse=fuse, delay_wgrad_compute=True, caller_managed_grad_sync=True
-        )
+        model, context = _fused_linear_stack(distributed_setup, fuse=fuse, delay_wgrad_compute=True)
         grads[fuse] = _stalled_backward_grads(
             distributed_setup, model, context, delay_wgrad_compute=True
         )
